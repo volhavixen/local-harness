@@ -1,6 +1,6 @@
 ---
 name: local-harness
-description: Use when starting or resuming substantial local development, reviewing an MR/PR, or preparing a verified result for the user's manual acceptance, especially across interrupted runs or parallel chats. Not needed for short explanations or isolated text corrections.
+description: Use when starting or resuming substantial local development, reviewing an MR/PR, preparing a verified result for manual acceptance, or managing local run environments, models and cleanup, especially across interrupted runs or parallel chats. Not needed for short explanations or isolated text corrections.
 ---
 
 # Local harness
@@ -23,6 +23,8 @@ description: Use when starting or resuming substantial local development, review
    режим, разрешённые действия, источники требований, каталог состояния и
    владельцев актуальных знаний. Перед завершением выполнить описанную там
    передачу знаний.
+   При подготовке нового прогона и его завершении применять
+   [общие среды, хранение моделей и безопасную уборку](references/resources-and-cleanup.md).
 4. До изменения существующего функционала определить вид и выполнить исходную
    проверку по [правилу для затронутого продукта](../../AGENTS.md#обязательный-порядок-при-расширении-существующего-продукта).
    До первой навигации и каждого нового браузерного сценария соблюдать
@@ -37,6 +39,8 @@ description: Use when starting or resuming substantial local development, review
    [правилам разбора расхождений](../../AGENTS.md#понимание-задач-и-эффективность-работы),
    оценить готовность по матрице из шага 2 и заполнить
    [форму handoff](assets/handoff.md): вывод, доказательства и ограничения.
+   Указать убранные временные материалы и оставленные ресурсы, их владельцев
+   и условия дальнейшего хранения по процедуре уборки из шага 3.
 
 ## Условные процедуры
 
@@ -52,6 +56,8 @@ description: Use when starting or resuming substantial local development, review
   [совместимость сохраняемых данных](references/data-compatibility.md).
 - Завершение использования собственных временных ресурсов:
   [уборка процессов и браузеров](../../AGENTS.md#уборка-собственных-временных-браузеров-и-серверов).
+- Общие среды, модели, временные файлы или порученная очистка диска:
+  [ресурсы прогонов и безопасная уборка](references/resources-and-cleanup.md).
 
 Связанные правила обязательны при указанном условии, а ссылки не заменяют их
 прочтение и применение. Не загружать неприменимые условные процедуры.
