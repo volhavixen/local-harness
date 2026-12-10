@@ -594,7 +594,7 @@ def main():
     parser.add_argument('--owner', help='Chat/task identifier; never include secrets')
     parser.add_argument('--class', dest='workload', choices=['heavy', 'light', 'network'], default='heavy',
                         help='Explicit resource class; light/network share two parallel places')
-    parser.add_argument('--runner', choices=['generic', 'vitest', 'jest', 'playwright', 'pytest'], default='generic')
+    parser.add_argument('--runner', choices=['generic', 'vitest', 'jest', 'playwright', 'pytest', 'node'], default='generic')
     parser.add_argument('--workers', type=int, choices=[1, 2], default=1)
     parser.add_argument('--profile', choices=['exclusive', 'unit'], default='exclusive',
                         help='Heavy unit jobs may share the slot in FIFO order, with one worker and memory checks')
@@ -657,7 +657,8 @@ def main():
             parser.error('Unit Vitest commands must use run, not watch mode')
     if not command and not args.reserve_screens:
         parser.error('Supply a finite command after --')
-    flags = ('--maxWorkers', '--minWorkers', '--workers', '--max-workers', '--numprocesses')
+    flags = ('--maxWorkers', '--minWorkers', '--workers', '--max-workers', '--numprocesses',
+             '--test-concurrency')
     compact_xdist = lambda x: x.startswith('-n') and (x[2:].isdigit() or
                                                    (args.profile == 'unit' and len(x) > 2))
     if any(x.split('=')[0] in flags or x == '-n' or compact_xdist(x) for x in command):
@@ -666,6 +667,14 @@ def main():
     unit_wrapper = (args.profile == 'unit' and len(command) >= 3
                     and Path(command[0]).name.lower().startswith('python')
                     and Path(command[1]).name == 'runner.py' and command[2] == '_worker')
+    # Require the direct test invocation: a script's '--test' argument is not
+    # Node's test runner. Insert runtime options before any test-file operands.
+    native_node = (len(command) >= 2 and Path(command[0]).name in ('node', 'nodejs')
+                   and command[1] == '--test')
+    if runner == 'node' and not native_node:
+        parser.error('Node runner requires a direct node --test command')
+    if runner == 'generic' and native_node:
+        runner = 'node'
     if runner == 'generic' and not unit_wrapper:
         names = [Path(x).name for x in command]
         runner = next((name for name in ('vitest', 'jest', 'playwright', 'pytest') if name in names), runner)
@@ -690,6 +699,8 @@ def main():
         if args.profile == 'unit':
             # Prevent project addopts/PYTEST_ADDOPTS from silently enabling xdist.
             command += ['-p', 'no:xdist', '-p', 'no:xdist.plugin', '-p', 'no:xdist.looponfail']
+    elif runner == 'node':
+        command.insert(2, f'--test-concurrency={args.workers}')
     cancelled = []
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda signum, frame: cancelled.append(signum))

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -227,6 +228,37 @@ class UnitProfileTests(unittest.TestCase):
         self.assertIn('--maxWorkers=1', r.stdout)
         self.assertIn('--minWorkers=1', r.stdout)
         self.assertEqual(self.status()['unit_active'], [])
+
+    @unittest.skipUnless(shutil.which('node'), 'Native Node runtime is not installed')
+    def test_native_node_tests_are_serial_and_preserve_exit_code(self):
+        test = self.state / 'serial.test.cjs'
+        test.write_text("const {test}=require('node:test');\n"
+                        "const assert=require('node:assert/strict');\n"
+                        "test('serial invocation',()=>assert.ok(process.execArgv.includes('--test-concurrency=1')));\n")
+        for runner in ([], ['--runner', 'node']):
+            with self.subTest(runner=runner):
+                result = self.cli('--profile', 'unit', *runner, '--',
+                                  shutil.which('node'), '--test', str(test))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('pass 1', result.stdout)
+                self.assertEqual(self.history()[0]['runner'], 'node')
+        test.write_text("const {test}=require('node:test');\n"
+                        "test('intentional failure',()=>{throw new Error('negative control')});\n")
+        result = self.cli('--profile', 'unit', '--', 'node', '--test', str(test))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('negative control', result.stdout)
+        self.assertEqual(self.history()[0]['exit_code'], 1)
+        self.assertEqual(self.status()['unit_active'], [])
+
+    def test_native_node_runner_rejects_non_test_commands_and_worker_override(self):
+        for command in [('node', 'script.js', '--test'), ('node', '-e', 'pass', '--test'),
+                        ('python3', '--test'), ('node', '--test', '--test-concurrency=2'),
+                        ('node', '--test', '--test-concurrency', '2'),
+                        ('node', '--test', '--watch')]:
+            with self.subTest(command=command):
+                result = self.cli('--profile', 'unit', '--runner', 'node', '--', *command)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(self.history(), [], 'Invalid command must not enter the queue')
 
 
 if __name__ == '__main__':

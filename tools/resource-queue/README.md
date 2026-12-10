@@ -263,6 +263,22 @@ Darwin использует kernel memory-pressure level, vm_stat и реаль�
   pnpm exec vitest run
 ```
 
+Прямой native Node runner определяется автоматически; `--runner node` можно
+указать явно. Команда должна начинаться с `node --test` (или `nodejs --test`,
+включая абсолютный путь к runtime); остальные параметры и пути тестов идут далее:
+
+```sh
+/opt/homebrew/bin/python3.14 "$HARNESS_QUEUE" --class heavy --profile unit \
+  --label "native unit" --owner "task-id" --workers 1 -- \
+  node --test path/to/example.test.js
+```
+
+Очередь вставляет `--test-concurrency=1` перед параметрами и путями тестов;
+без профиля unit значение задаёт `--workers`. Свой `--test-concurrency` не
+передавать: обе формы (`=N` и отдельный аргумент) отвергаются до регистрации.
+Скрипт `node script.js --test`, eval и package-manager обёртки не распознаются
+как прямой native runner. Watch-режим в профиле unit запрещён.
+
 Worker-флаги добавляет очередь. Не передавайте свои concurrency flags. Для
 составного Python-скрипта профиль допустим только по явному контракту serial unit;
 сборку/E2E внутри него запускать нельзя. Проектный runner может иметь собственный allowlist и
