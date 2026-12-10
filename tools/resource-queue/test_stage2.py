@@ -43,7 +43,7 @@ class ParallelTests(unittest.TestCase):
         status = self.status()
         self.assertIsNone(status['active'])
         self.assertEqual(status['parallel_active'], [])
-        self.assertEqual(status['limits'], {'heavy': 1, 'parallel': 2})
+        self.assertEqual(status['limits'], {'heavy': 1, 'parallel': 2, 'unit': 2})
         self.assertEqual(status['waiting'], [])
 
     def test_light_and_network_run_while_heavy_and_its_waiter_remain_blocked(self):

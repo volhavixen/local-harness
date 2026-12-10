@@ -1,0 +1,16 @@
+{
+  "workspace": "/absolute/path/to/current/workspace",
+  "goal": "Exact remaining outcome",
+  "user_request": "Exact authorized request and relevant later corrections",
+  "authorized_actions": ["Actions already authorized by the user"],
+  "constraints": ["Applicable restrictions; pending approvals remain pending"],
+  "decisions": ["Decision, reason, scope and reconsideration condition"],
+  "progress": ["Completed work; exact head/base and relevant dirty changes"],
+  "evidence": ["Absolute path or URL; verified version and limits"],
+  "verification": ["Completed checks and remaining applicable checks"],
+  "next_step": "One concrete next operation",
+  "resources": [],
+  "active_agents": [],
+  "ready": false,
+  "completed": false
+}

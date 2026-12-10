@@ -10,12 +10,20 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import shutil
 import subprocess
 import sys
 import time
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from unit_memory import unit_memory_admission
+
 DEFAULT_STATE = Path(__file__).resolve().parent / 'state'
 PARALLEL_LIMIT = 2
+UNIT_LIMIT = 2
+# Distinguish clock origins even if an observer reuses a dead wrapper's PID.
+CLOCK_ORIGIN = secrets.token_hex(16)
 
 
 def workload(row):
@@ -29,6 +37,17 @@ def parallel_admission(rows, ident):
     active = sum(workload(r) != 'heavy' and r['phase'] == 'active' for r in rows)
     pending = [r for r in rows if r['phase'] == 'parallel_queued']
     return active < PARALLEL_LIMIT and bool(pending) and pending[0]['id'] == ident
+
+
+def unit_profile(row):
+    return workload(row) == 'heavy' and row.get('profile', 'exclusive') == 'unit'
+
+
+def unit_admission(rows, ident):
+    pending = [r for r in rows if workload(r) == 'heavy' and r['phase'] == 'queued']
+    active = [r for r in rows if workload(r) == 'heavy' and r['phase'] in ('active', 'draining')]
+    return (bool(pending) and pending[0]['id'] == ident
+            and all(unit_profile(r) for r in active) and len(active) < UNIT_LIMIT)
 
 
 def live_existing(state):
@@ -66,15 +85,28 @@ def metadata_lock(state):
 
 
 def with_durations(row, monotonic=None):
-    monotonic = time.monotonic() if monotonic is None else monotonic
     result = dict(row)
     if 'finished_at' in row:
         return result
+    monotonic = time.monotonic() if monotonic is None else monotonic
+    now = time.time()
     queued = row.get('queued_monotonic')
     started = row.get('started_monotonic')
-    result['wait_seconds'] = (max(0, (started if started is not None else monotonic) - queued)
-                              if queued is not None else None)
-    result['run_seconds'] = max(0, monotonic - started) if started is not None else None
+    # On macOS Python 3.9, monotonic() has a process-local origin. Only compare
+    # the observer's clock with its own rows; two saved stamps from the same
+    # writer remain comparable. Foreign live durations use wall timestamps.
+    own_clock = row.get('pid') == os.getpid() and row.get('clock_origin') == CLOCK_ORIGIN
+    if queued is not None and (started is not None or own_clock):
+        result['wait_seconds'] = max(0, (started if started is not None else monotonic) - queued)
+    else:
+        queued_at = row.get('queued_at')
+        end = row.get('started_at', now)
+        result['wait_seconds'] = max(0, end - queued_at) if queued_at is not None else None
+    if own_clock and started is not None:
+        result['run_seconds'] = max(0, monotonic - started)
+    else:
+        started_at = row.get('started_at')
+        result['run_seconds'] = max(0, now - started_at) if started_at is not None else None
     return result
 
 
@@ -109,7 +141,7 @@ class Queue:
             if estimated:
                 result['observed_finished_at'] = result.pop('finished_at')
                 result['finished_at'] = None
-            for key in ('token', 'queued_monotonic', 'started_monotonic'):
+            for key in ('token', 'queued_monotonic', 'started_monotonic', 'clock_origin'):
                 result.pop(key, None)
             atomic_json(target, result)
         self.request_path(row['id']).unlink(missing_ok=True)
@@ -155,6 +187,7 @@ class Queue:
                 atomic_json(counter, {'next_sequence': sequence + 1})
                 row = dict(details, id=ident, sequence=sequence, pid=os.getpid(),
                            queued_at=time.time(), queued_monotonic=time.monotonic(),
+                           clock_origin=CLOCK_ORIGIN,
                            phase='queued' if workload(details) == 'heavy' else 'parallel_queued')
                 atomic_json(self.request_path(ident), row)
             return row, lease
@@ -185,12 +218,13 @@ class Queue:
                 active = json.loads(path.read_text())
             except FileNotFoundError:
                 return
-            if active.get('id') == ident:
+            if active.get('id') == ident or unit_profile(active):
                 path.unlink(missing_ok=True)
 
     def snapshot(self):
         with metadata_lock(self.state):
             rows = self.live_requests()
+            units = [with_durations(r) for r in rows if unit_profile(r) and r['phase'] == 'active']
             active = None
             with (self.state / 'slot.lock').open('a+') as slot:
                 try:
@@ -200,7 +234,8 @@ class Queue:
                         active = json.loads((self.state / 'active.json').read_text())
                     except FileNotFoundError:
                         active = {'phase': 'starting', 'legacy': True}
-                    current = next((r for r in rows if r['id'] == active.get('id')), None)
+                    current = (units[0] if units else
+                               next((r for r in rows if r['id'] == active.get('id')), None))
                     if current:
                         token = active.get('token')
                         active = with_durations(current)
@@ -215,10 +250,10 @@ class Queue:
                 lane = 'heavy' if workload(row) == 'heavy' else 'parallel'
                 lane_positions[lane] += 1
                 row.update(lane=lane, lane_position=lane_positions[lane])
-            return {'active': active, 'waiting': waiting,
+            return {'active': active, 'waiting': waiting, 'unit_active': units,
                     'parallel_active': [with_durations(r) for r in rows
                                         if workload(r) != 'heavy' and r['phase'] == 'active'],
-                    'limits': {'heavy': 1, 'parallel': PARALLEL_LIMIT},
+                    'limits': {'heavy': 1, 'parallel': PARALLEL_LIMIT, 'unit': UNIT_LIMIT},
                     'existing_checks': live_existing(self.state)}
 
     def past(self, limit):
@@ -242,7 +277,16 @@ def human_status(status):
 
     lines = []
     active = status['active']
-    if active:
+    units = status.get('unit_active', [])
+    if units:
+        lines.append(f'Unit running ({len(units)}/{UNIT_LIMIT}, one worker each):')
+        for row in units:
+            lines.append(f'  {describe(row)} | running={seconds(row.get("run_seconds"))}')
+            if row.get('completion_unobserved'):
+                lines.append('    Direct child exited; inherited descendants still hold this unit place.')
+            if row.get('memory_notice'):
+                lines.append('    memory: ' + safe_text(str(row['memory_notice'].get('reason'))))
+    elif active:
         lines.append('Heavy running: ' + describe(active))
         lines.append(f'  phase={active.get("phase", "unknown")} | '
                      f'waited={seconds(active.get("wait_seconds"))} | '
@@ -260,6 +304,8 @@ def human_status(status):
     for row in status['waiting']:
         lines.append(f'  {row["position"]}. {describe(row)} | waiting={seconds(row["wait_seconds"])}'
                      f' | lane={row.get("lane", "heavy")} #{row.get("lane_position", row["position"])}')
+        if row.get('memory_wait'):
+            lines.append('    memory wait: ' + safe_text(str(row['memory_wait'].get('reason'))))
     if status['existing_checks']:
         lines.append('Existing checks still draining: ' + ', '.join(map(str, status['existing_checks'])))
     lines.append('Heavy and parallel admission have separate FIFO lanes; remaining time is not estimated.')
@@ -270,9 +316,49 @@ def timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec='seconds') if value else 'unknown'
 
 
+def disk_admission(state, cwd, command):
+    """Optional machine policy; exact cleanup argv can recover a full disk."""
+    policy_path = state / 'disk-policy.json'
+    try:
+        policy = json.loads(policy_path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(policy, dict):
+        raise ValueError('Disk policy must be an object')
+    minimum = policy.get('min_free_bytes')
+    cleanup = policy.get('cleanup_command', [])
+    if type(minimum) is not int or minimum < 0:
+        raise ValueError('Disk policy min_free_bytes must be a nonnegative integer')
+    if not isinstance(cleanup, list) or any(not isinstance(x, str) or not x for x in cleanup):
+        raise ValueError('Disk policy cleanup_command must be an argv list')
+    if cleanup and command == cleanup:
+        return None
+    protected_path = state.resolve()
+    available = shutil.disk_usage(protected_path).free
+    if available < minimum:
+        return {'free_bytes': available, 'required_bytes': minimum,
+                'path': str(protected_path), 'command_cwd': str(cwd)}
+    return None
+
+
 def run_command(queue, row, lease, command, cancelled, slot=None):
     if cancelled:
         return 'cancelled', 128 + cancelled[0]
+    if workload(row) == 'heavy':
+        try:
+            blocked = disk_admission(queue.state, row['cwd'], command)
+        except (OSError, ValueError, TypeError) as error:
+            row['disk_guard'] = {'error': str(error)}
+            print(f'Disk policy invalid/unavailable; new heavy command blocked: {error}',
+                  file=sys.stderr, flush=True)
+            return 'disk_policy_error', 78
+        if blocked:
+            row['disk_guard'] = blocked
+            print(f'Low disk: {blocked["free_bytes"] / 2**30:.2f} GiB free; '
+                  f'{blocked["required_bytes"] / 2**30:.2f} GiB required. '
+                  'New heavy command blocked; use the configured cache cleanup command.',
+                  file=sys.stderr, flush=True)
+            return 'disk_blocked', 75
     inherited = (lease.fileno(),) + ((slot.fileno(),) if slot is not None else ())
     try:
         child = subprocess.Popen(command, pass_fds=inherited, start_new_session=True)
@@ -289,6 +375,7 @@ def run_command(queue, row, lease, command, cancelled, slot=None):
         # still runs just because persisting its PID failed.
         persistence_error = error
     forwarded = False
+    last_memory_check = time.monotonic()
     while child.poll() is None:
         if cancelled and not forwarded:
             try:
@@ -296,6 +383,18 @@ def run_command(queue, row, lease, command, cancelled, slot=None):
             except ProcessLookupError:
                 pass
             forwarded = True
+        if unit_profile(row) and time.monotonic() - last_memory_check >= 5:
+            try:
+                notice = unit_memory_admission(queue.state, 1)
+            except Exception as error:
+                notice = {'reason': 'memory_monitor_unavailable', 'error_type': type(error).__name__}
+            row['memory_notice'] = notice
+            try:
+                with metadata_lock(queue.state):
+                    queue.save_active(row)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                persistence_error = persistence_error or error
+            last_memory_check = time.monotonic()
         time.sleep(.1)
     if persistence_error:
         row['metadata_warning'] = 'child_pid_update_failed'
@@ -412,6 +511,74 @@ def execute(queue, row, lease, command, cancelled, screen_label):
             release_marker.unlink(missing_ok=True)
 
 
+def execute_unit(queue, row, lease, command, cancelled):
+    """Shared access to the existing slot; older exclusive wrappers still fence it."""
+    outcome, exit_code = 'unknown', None
+    try:
+        with (queue.state / 'slot.lock').open('a+') as slot:
+            last_notice = 0
+            while True:
+                if cancelled:
+                    outcome, exit_code = 'cancelled', 128 + cancelled[0]
+                    return exit_code
+                # Sensors can time out. Do not hold the shared metadata lock
+                # while reading them; revalidate FIFO/capacity before admission.
+                with metadata_lock(queue.state):
+                    probe_rows = queue.live_requests()
+                    probe_count = (sum(unit_profile(r) and r['phase'] == 'active' for r in probe_rows)
+                                   if unit_admission(probe_rows, row['id']) else None)
+                blocked = unit_memory_admission(queue.state, probe_count) if probe_count is not None else None
+                if cancelled:
+                    continue
+                admitted = False
+                with metadata_lock(queue.state):
+                    rows = queue.live_requests()
+                    if probe_count is not None and unit_admission(rows, row['id']) and not live_existing(queue.state):
+                        active_count = sum(unit_profile(r) and r['phase'] == 'active' for r in rows)
+                        if active_count > probe_count:
+                            continue
+                        if blocked:
+                            row['memory_wait'] = blocked
+                            atomic_json(queue.request_path(row['id']), row)
+                        else:
+                            try:
+                                fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                pass
+                            else:
+                                row.pop('memory_wait', None)
+                                row.update(phase='active', acquired_at=time.time(), started_at=time.time(),
+                                           started_monotonic=time.monotonic())
+                                queue.save_active(row)
+                                admitted = True
+                    if not admitted and time.monotonic() - last_notice >= 30:
+                        pending = [r for r in rows if workload(r) == 'heavy' and r['phase'] == 'queued']
+                        position = next(i for i, r in enumerate(pending, 1) if r['id'] == row['id'])
+                        reason = (row.get('memory_wait') or {}).get('reason', 'FIFO or occupied slot')
+                        print(f'Unit queue position={position}; {safe_text(str(reason))}', file=sys.stderr, flush=True)
+                        last_notice = time.monotonic()
+                if admitted:
+                    break
+                time.sleep(.25)
+            print(f'Unit place acquired; workers=1; request={row["id"]}', file=sys.stderr, flush=True)
+            outcome, exit_code = run_command(queue, row, lease, command, cancelled, slot)
+            return exit_code
+    finally:
+        with metadata_lock(queue.state):
+            # Closing our copy leaves an inherited flock held by descendants.
+            # A normal direct-child exit is not proof that the unit place is free.
+            lease.close()
+            with queue.lease_path(row['id']).open('r+') as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    row.update(completion_unobserved=True, direct_exit_code=exit_code)
+                    queue.save_active(row)
+                else:
+                    queue.finish(row, outcome, exit_code, estimated=exit_code is None)
+                    queue.clear_active(row['id'])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, default=DEFAULT_STATE,
@@ -429,6 +596,8 @@ def main():
                         help='Explicit resource class; light/network share two parallel places')
     parser.add_argument('--runner', choices=['generic', 'vitest', 'jest', 'playwright', 'pytest'], default='generic')
     parser.add_argument('--workers', type=int, choices=[1, 2], default=1)
+    parser.add_argument('--profile', choices=['exclusive', 'unit'], default='exclusive',
+                        help='Heavy unit jobs may share the slot in FIFO order, with one worker and memory checks')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
@@ -476,15 +645,33 @@ def main():
         return 0
     if args.reserve_screens and (command or args.runner != 'generic' or args.workload != 'heavy'):
         parser.error('Screen reservation is heavy and takes no command or test runner')
+    if args.profile == 'unit':
+        if args.workload != 'heavy' or args.workers != 1 or args.reserve_screens:
+            parser.error('Unit profile requires heavy class, one worker, and no screen reservation')
+        forbidden = {'playwright', 'next', 'build', 'dev', 'test:e2e', 'watch', '-w', '-f', '--looponfail'}
+        if args.runner == 'playwright' or any(Path(x).name in forbidden or x.startswith('--watch')
+                                               or x.startswith('--browser') or x.startswith('build:')
+                                               or x.startswith('test:e2e:') for x in command):
+            parser.error('Builds, browsers, servers and watch commands require the exclusive profile')
+        if any(Path(x).name == 'vitest' for x in command) and not any(x in ('run', '--run') for x in command):
+            parser.error('Unit Vitest commands must use run, not watch mode')
     if not command and not args.reserve_screens:
         parser.error('Supply a finite command after --')
     flags = ('--maxWorkers', '--minWorkers', '--workers', '--max-workers', '--numprocesses')
-    if any(x.split('=')[0] in flags or x == '-n' or (x.startswith('-n') and x[2:].isdigit()) for x in command):
+    compact_xdist = lambda x: x.startswith('-n') and (x[2:].isdigit() or
+                                                   (args.profile == 'unit' and len(x) > 2))
+    if any(x.split('=')[0] in flags or x == '-n' or compact_xdist(x) for x in command):
         parser.error('Set concurrency with wrapper --workers 1 or 2 before --')
     runner = args.runner
-    if runner == 'generic':
+    unit_wrapper = (args.profile == 'unit' and len(command) >= 3
+                    and Path(command[0]).name.lower().startswith('python')
+                    and Path(command[1]).name == 'runner.py' and command[2] == '_worker')
+    if runner == 'generic' and not unit_wrapper:
         names = [Path(x).name for x in command]
         runner = next((name for name in ('vitest', 'jest', 'playwright', 'pytest') if name in names), runner)
+    if (args.profile == 'unit' and runner == 'generic' and not unit_wrapper
+            and not Path(command[0]).name.lower().startswith('python')):
+        parser.error('Declare the unit test runner so worker=1 can be enforced, or use a project cleanup runner')
     if args.workload != 'heavy' and args.workers != 1:
         parser.error('Light/network commands use exactly one worker')
     if args.workload != 'heavy' and runner == 'playwright':
@@ -497,13 +684,18 @@ def main():
             command += ['--minWorkers=1']
     elif runner == 'playwright':
         command += [f'--workers={args.workers}']
-    elif runner == 'pytest' and args.workers == 2:
-        parser.error('pytest defaults to serial; use a project-supported xdist command separately')
+    elif runner == 'pytest':
+        if args.workers == 2:
+            parser.error('pytest defaults to serial; use a project-supported xdist command separately')
+        if args.profile == 'unit':
+            # Prevent project addopts/PYTEST_ADDOPTS from silently enabling xdist.
+            command += ['-p', 'no:xdist', '-p', 'no:xdist.plugin', '-p', 'no:xdist.looponfail']
     cancelled = []
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda signum, frame: cancelled.append(signum))
     details = {'cwd': os.getcwd(), 'runner': runner, 'workers': args.workers,
                'workload': args.workload,
+               'profile': args.profile,
                'kind': 'screens' if args.reserve_screens else 'command',
                'label': safe_text(args.reserve_screens or args.label or Path(command[0]).name),
                'owner': safe_text(args.owner) if args.owner else None}
@@ -511,6 +703,8 @@ def main():
     with lease:
         if args.workload != 'heavy':
             return execute_parallel(queue, row, lease, command, cancelled)
+        if args.profile == 'unit':
+            return execute_unit(queue, row, lease, command, cancelled)
         return execute(queue, row, lease, command, cancelled, args.reserve_screens)
 
 

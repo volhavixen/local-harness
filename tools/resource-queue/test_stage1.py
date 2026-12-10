@@ -320,16 +320,90 @@ class TimingUnitTests(unittest.TestCase):
         spec.loader.exec_module(self.module)
 
     def test_elapsed_uses_monotonic_clock_and_never_negative(self):
-        row = {'queued_at': 1000, 'queued_monotonic': 10, 'started_at': 1001,
+        row = {'pid': os.getpid(), 'clock_origin': self.module.CLOCK_ORIGIN,
+               'queued_at': 1000, 'queued_monotonic': 10, 'started_at': 1001,
                'started_monotonic': 12}
         view = self.module.with_durations(row, monotonic=15)
         self.assertEqual(view['wait_seconds'], 2)
         self.assertEqual(view['run_seconds'], 3)
         self.assertNotIn('wait_seconds', row)
-        view = self.module.with_durations({'queued_at': 1000, 'queued_monotonic': 10},
+        view = self.module.with_durations({'pid': os.getpid(), 'clock_origin': self.module.CLOCK_ORIGIN,
+                                          'queued_at': 1000, 'queued_monotonic': 10},
                                           monotonic=9)
         self.assertEqual(view['wait_seconds'], 0)
         self.assertIsNone(view['run_seconds'])
+
+    def test_foreign_waiter_uses_timestamp_not_observers_monotonic_origin(self):
+        row = {'pid': os.getpid() + 1, 'queued_at': 1000, 'queued_monotonic': .05}
+        with mock.patch.object(self.module.time, 'time', return_value=1030):
+            view = self.module.with_durations(row, monotonic=131900)
+        self.assertEqual(view['wait_seconds'], 30)
+        self.assertIsNone(view['run_seconds'])
+        self.assertNotIn('wait_seconds', row)
+
+    def test_foreign_active_keeps_recorded_wait_and_uses_timestamp_for_run(self):
+        row = {'pid': os.getpid() + 1, 'queued_at': 1000, 'queued_monotonic': .05,
+               'started_at': 1010, 'started_monotonic': 10.05}
+        with mock.patch.object(self.module.time, 'time', return_value=1030):
+            view = self.module.with_durations(row, monotonic=131900)
+        self.assertAlmostEqual(view['wait_seconds'], 10)
+        self.assertEqual(view['run_seconds'], 20)
+
+    def test_legacy_duration_without_pid_uses_timestamps(self):
+        with mock.patch.object(self.module.time, 'time', return_value=1030):
+            view = self.module.with_durations({'queued_at': 1000, 'started_at': 1010}, monotonic=1)
+        self.assertEqual(view['wait_seconds'], 10)
+        self.assertEqual(view['run_seconds'], 20)
+
+    def test_foreign_duration_clamps_backward_wall_clock_and_preserves_history(self):
+        row = {'pid': os.getpid() + 1, 'queued_at': 1000, 'started_at': 1010}
+        with mock.patch.object(self.module.time, 'time', return_value=900):
+            view = self.module.with_durations(row, monotonic=131900)
+        self.assertEqual(view['wait_seconds'], 10)
+        self.assertEqual(view['run_seconds'], 0)
+        finished = dict(row, finished_at=1040, wait_seconds=10, run_seconds=30)
+        self.assertEqual(self.module.with_durations(finished, monotonic=131900), finished)
+
+    def test_reused_pid_does_not_make_foreign_clock_local(self):
+        row = {'pid': os.getpid(), 'queued_at': 1000, 'queued_monotonic': .05,
+               'started_at': 1010, 'started_monotonic': 10.05,
+               'clock_origin': 'a-previous-process'}
+        with mock.patch.object(self.module.time, 'time', return_value=1030):
+            view = self.module.with_durations(row, monotonic=131900)
+        self.assertAlmostEqual(view['wait_seconds'], 10)
+        self.assertEqual(view['run_seconds'], 20)
+
+    def test_snapshot_corrects_foreign_clock_without_rewriting_live_fifo(self):
+        with tempfile.TemporaryDirectory(dir=SCRIPT.parent) as directory:
+            queue = self.module.Queue(Path(directory))
+            leases = []
+            try:
+                for sequence in (1, 2, 3):
+                    row = {'id': f'{sequence:032x}', 'sequence': sequence,
+                           'pid': os.getpid(), 'clock_origin': 'another-interpreter',
+                           'phase': 'active' if sequence == 1 else 'queued',
+                           'queued_at': 1000, 'queued_monotonic': .05}
+                    if sequence == 1:
+                        row.update(started_at=1010, started_monotonic=10.05)
+                        self.module.atomic_json(queue.state / 'active.json', row)
+                    self.module.atomic_json(queue.request_path(row['id']), row)
+                    lease = queue.lease_path(row['id']).open('w+')
+                    fcntl.flock(lease, fcntl.LOCK_EX)
+                    leases.append(lease)
+                before = {p: p.read_bytes() for p in queue.requests.glob('*.json')}
+                with (queue.state / 'slot.lock').open('a+') as slot:
+                    fcntl.flock(slot, fcntl.LOCK_EX)
+                    with mock.patch.object(self.module.time, 'time', return_value=1030), \
+                            mock.patch.object(self.module.time, 'monotonic', return_value=131900):
+                        view = queue.snapshot()
+                self.assertEqual(view['active']['run_seconds'], 20)
+                self.assertEqual([r['sequence'] for r in view['waiting']], [2, 3])
+                self.assertEqual([r['wait_seconds'] for r in view['waiting']], [30, 30])
+                self.assertEqual({p: p.read_bytes() for p in before}, before)
+                self.assertEqual(list(queue.history.glob('*.json')), [])
+            finally:
+                for lease in leases:
+                    lease.close()
 
     def test_active_cleanup_cannot_erase_a_legacy_successor(self):
         with tempfile.TemporaryDirectory(dir=SCRIPT.parent) as directory:
