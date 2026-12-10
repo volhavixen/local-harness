@@ -4,6 +4,7 @@
 
 ```yaml
 mode: null
+task_id: null
 subject: null
 repository: null
 worktree: null
@@ -14,11 +15,28 @@ initial_dirty_changes: null
 accepted_base_and_skill_revision: null
 queue_revision_or_fingerprint: null
 coordinator_thread: null
+state_document: null
+plan_document: null
+progress_document: null
+run_directory: null
+external_workflow_version: null
+workflow_adapter_revision: null
 allowed_actions: []
 ```
 
 `null` означает «ещё не установлено», не отсутствие риска или успешную проверку.
 Для проекта без Git указать иной идентификатор исходников и предел проверки.
+Состояние и прогресс вести в указанных основных документах; если это существующая
+проектная задача/план, не заполнять здесь второй расходящийся журнал.
+
+## Реестр доказательств
+
+| Attempt ID | Сценарий / этапы | Исходная запись и assessment | Повторное использование: итоговая версия, основание и предел |
+| --- | --- | --- | --- |
+
+Одна строка на фактическую попытку; результат и счётчики читать по ссылке.
+При цитировании в review/handoff не создавать новую попытку. Порядок — по
+[единому реестру](https://github.com/volhavixen/local-harness/blob/main/skills/local-harness/references/run-results.md#единый-реестр-доказательств).
 
 ## Цель и готовность
 

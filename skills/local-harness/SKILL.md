@@ -16,6 +16,9 @@ description: Use when starting or resuming substantial local development, review
    Версию общей базы и skill брать из принятой установки, а не автоматически из нового HEAD.
    Их [границы полномочий](../../AGENTS.md#подключение-local-harness) сохраняются;
    переход между процедурами не создаёт нового поручения.
+   Если подключён superpowers, до выбора его процедуры прочитать
+   [правило совместной работы](references/workflow-integration.md),
+   в Codex — также [адаптацию инструментов](references/codex-tools.md).
 2. До реализации или основного ревью прочитать
    [классификацию S1–S7, матрицу T1–T6 и критерий готовности](references/scope-and-applicability.md).
    Это единственный владелец определений существенности и применимости.
