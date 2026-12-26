@@ -6,6 +6,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+import heavy_check
 
 SCRIPT = Path(__file__).with_name('heavy_check.py')
 
@@ -46,6 +49,62 @@ class QueueTests(unittest.TestCase):
             r = self.run_cli(*opts, '--', *command)
             self.assertEqual(r.returncode, 2)
             self.assertFalse(marker.exists())
+
+    def test_vitest_accepts_v4_cli_and_bounds_legacy_pools(self):
+        # A strict v4-style CLI rejects minWorkers; v2/v3 pools consume these
+        # environment bounds before falling back to CPU-based defaults.
+        fixture = self.state / 'vitest'
+        fixture.write_text(
+            'import argparse,json,os\n'
+            'p=argparse.ArgumentParser()\n'
+            'p.add_argument("--maxWorkers",type=int,required=True)\n'
+            'args=p.parse_args()\n'
+            'print(json.dumps({"max":args.maxWorkers,"pools":{pool:['
+            'os.environ.get("VITEST_MIN_"+pool),os.environ.get("VITEST_MAX_"+pool)] '
+            'for pool in ("THREADS","FORKS")}}))\n')
+        inherited = dict(os.environ, VITEST_MIN_THREADS='8', VITEST_MAX_THREADS='8',
+                         VITEST_MIN_FORKS='8', VITEST_MAX_FORKS='8')
+        for runner in ('generic', 'vitest'):
+            for workers in (1, 2):
+                with self.subTest(runner=runner, workers=workers):
+                    result = subprocess.run(
+                        self.command('--runner', runner, '--workers', str(workers),
+                                     '--', sys.executable, str(fixture)),
+                        env=inherited, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {
+                        'max': workers, 'pools': {
+                            'THREADS': ['1', str(workers)],
+                            'FORKS': ['1', str(workers)],
+                        },
+                    })
+
+    def test_vitest_environment_bounds_override_inherited_values_without_mutation(self):
+        with mock.patch.dict(os.environ, {'VITEST_MIN_THREADS': '8', 'VITEST_MAX_FORKS': '8'}):
+            original = dict(os.environ)
+            for workers in (1, 2):
+                env = heavy_check.runner_environment('vitest', workers)
+                for pool in ('THREADS', 'FORKS'):
+                    self.assertEqual(env['VITEST_MIN_' + pool], '1')
+                    self.assertEqual(env['VITEST_MAX_' + pool], str(workers))
+                self.assertEqual(env['PATH'], original['PATH'])
+            self.assertIsNone(heavy_check.runner_environment('generic', 1))
+            self.assertIsNone(heavy_check.runner_environment('jest', 1))
+            self.assertEqual(dict(os.environ), original)
+
+    def test_vitest_pool_environment_is_not_added_to_other_runners(self):
+        env = {key: value for key, value in os.environ.items()
+               if key not in ('VITEST_MIN_THREADS', 'VITEST_MAX_THREADS',
+                              'VITEST_MIN_FORKS', 'VITEST_MAX_FORKS')}
+        code = ('import os; assert not any(key in os.environ for key in '
+                '("VITEST_MIN_THREADS","VITEST_MAX_THREADS",'
+                '"VITEST_MIN_FORKS","VITEST_MAX_FORKS"))')
+        for runner in ('generic', 'jest'):
+            with self.subTest(runner=runner):
+                result = subprocess.run(
+                    self.command('--runner', runner, '--', sys.executable, '-c', code),
+                    env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_two_processes_cannot_overlap(self):
         marker = self.state / 'exclusive'

@@ -341,6 +341,18 @@ def disk_admission(state, cwd, command):
     return None
 
 
+def runner_environment(runner, workers):
+    if runner != 'vitest':
+        return None
+    # Vitest 4 removed --minWorkers. Vitest 2/3 still need a small minimum
+    # and consume these environment bounds for threads/forks (including VM pools).
+    env = os.environ.copy()
+    for pool in ('THREADS', 'FORKS'):
+        env['VITEST_MIN_' + pool] = '1'
+        env['VITEST_MAX_' + pool] = str(workers)
+    return env
+
+
 def run_command(queue, row, lease, command, cancelled, slot=None):
     if cancelled:
         return 'cancelled', 128 + cancelled[0]
@@ -361,7 +373,8 @@ def run_command(queue, row, lease, command, cancelled, slot=None):
             return 'disk_blocked', 75
     inherited = (lease.fileno(),) + ((slot.fileno(),) if slot is not None else ())
     try:
-        child = subprocess.Popen(command, pass_fds=inherited, start_new_session=True)
+        child = subprocess.Popen(command, pass_fds=inherited, start_new_session=True,
+                                 env=runner_environment(row.get('runner'), row.get('workers', 1)))
     except OSError as error:
         print(str(error), file=sys.stderr)
         return 'launch_error', 127
@@ -689,8 +702,6 @@ def main():
         parser.error('Network class is for network commands, not test runners')
     if runner in ('vitest', 'jest'):
         command += [f'--maxWorkers={args.workers}']
-        if runner == 'vitest':
-            command += ['--minWorkers=1']
     elif runner == 'playwright':
         command += [f'--workers={args.workers}']
     elif runner == 'pytest':

@@ -222,11 +222,14 @@ class UnitProfileTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
 
     def test_unit_worker_count_is_fixed_and_exit_code_preserved(self):
-        code = 'import sys; print(sys.argv[1:]); raise SystemExit(7)'
+        code = ('import os,sys; print(sys.argv[1:]); '
+                'assert all(os.environ.get("VITEST_"+bound+"_"+pool)=="1" '
+                'for bound in ("MIN","MAX") for pool in ("THREADS","FORKS")); '
+                'raise SystemExit(7)')
         r = self.cli('--profile','unit','--runner','vitest','--',sys.executable,'-c',code)
         self.assertEqual(r.returncode, 7, r.stderr)
         self.assertIn('--maxWorkers=1', r.stdout)
-        self.assertIn('--minWorkers=1', r.stdout)
+        self.assertNotIn('--minWorkers', r.stdout)
         self.assertEqual(self.status()['unit_active'], [])
 
     @unittest.skipUnless(shutil.which('node'), 'Native Node runtime is not installed')
